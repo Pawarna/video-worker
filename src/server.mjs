@@ -49,6 +49,25 @@ function runFfmpeg(args) {
   });
 }
 
+function probeVideoDuration(filePath) {
+  return new Promise((resolve) => {
+    const proc = spawn(ffmpegBin, ['-hide_banner', '-i', filePath], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    proc.on('error', () => resolve(4));
+    proc.on('close', () => {
+      const m = /Duration:\s*(\d+):(\d+):([\d.]+)/.exec(stderr);
+      if (!m) return resolve(4);
+      const secs = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+      resolve(Number.isFinite(secs) && secs > 0.5 ? secs : 4);
+    });
+  });
+}
+
 async function resolveBackgroundVideo(bgVideoKey, bgVideoUrl, tmpDir) {
   const safeKey = String(bgVideoKey || '')
     .replace(/[^a-z0-9_-]/gi, '')
@@ -113,7 +132,7 @@ app.post('/render-video', async (req, res) => {
     return res.status(400).json({ ok: false, error: 'overlayPngBase64 wajib diisi' });
   }
 
-  const duration = Math.min(8, Math.max(3, Number(durationSec) || 4));
+  const duration = Math.min(60, Math.max(3, Number(durationSec) || 30));
   const jobId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const tmpDir = path.join(os.tmpdir(), `fnc-render-${jobId}`);
 
@@ -125,50 +144,118 @@ app.post('/render-video', async (req, res) => {
     await fs.writeFile(overlayPath, Buffer.from(cleanBase64, 'base64'));
 
     const bgPath = await resolveBackgroundVideo(bgVideoKey, bgVideoUrl, tmpDir);
+    const bgDuration = await probeVideoDuration(bgPath);
+    const singleCycle = Math.min(duration, Math.max(2, Math.min(bgDuration, 10)));
 
-    await runFfmpeg([
-      '-y',
-      '-stream_loop',
-      '-1',
-      '-i',
-      bgPath,
-      '-i',
-      overlayPath,
-      '-f',
-      'lavfi',
-      '-i',
-      'anullsrc=channel_layout=stereo:sample_rate=44100',
-      '-filter_complex',
-      '[0:v]scale=1080:1350:force_original_aspect_ratio=increase,crop=1080:1350,setsar=1[bg];[1:v]scale=1080:1350[ov];[bg][ov]overlay=0:0:format=auto,format=yuv420p[out]',
-      '-map',
-      '[out]',
-      '-map',
-      '2:a',
-      '-t',
-      String(duration),
-      '-r',
-      '30',
-      '-c:v',
-      'libx264',
-      '-preset',
-      'veryfast',
-      '-crf',
-      '21',
-      '-pix_fmt',
-      'yuv420p',
-      '-c:a',
-      'aac',
-      '-b:a',
-      '128k',
-      '-ar',
-      '44100',
-      '-ac',
-      '2',
-      '-shortest',
-      '-movflags',
-      '+faststart',
-      outPath,
-    ]);
+    if (duration > singleCycle + 0.5) {
+      // Fast 2-pass render: composite 1 seamless loop cycle, then stream-copy + mux silent AAC to target duration
+      const cyclePath = path.join(tmpDir, 'cycle.mp4');
+      await runFfmpeg([
+        '-y',
+        '-stream_loop',
+        '-1',
+        '-i',
+        bgPath,
+        '-i',
+        overlayPath,
+        '-filter_complex',
+        '[0:v]scale=1080:1350:force_original_aspect_ratio=increase,crop=1080:1350,setsar=1[bg];[1:v]scale=1080:1350[ov];[bg][ov]overlay=0:0:format=auto,format=yuv420p[out]',
+        '-map',
+        '[out]',
+        '-t',
+        String(singleCycle),
+        '-r',
+        '30',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '22',
+        '-g',
+        '30',
+        '-pix_fmt',
+        'yuv420p',
+        '-an',
+        cyclePath,
+      ]);
+
+      await runFfmpeg([
+        '-y',
+        '-stream_loop',
+        '-1',
+        '-i',
+        cyclePath,
+        '-f',
+        'lavfi',
+        '-i',
+        'anullsrc=channel_layout=stereo:sample_rate=44100',
+        '-map',
+        '0:v',
+        '-map',
+        '1:a',
+        '-t',
+        String(duration),
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-ar',
+        '44100',
+        '-ac',
+        '2',
+        '-shortest',
+        '-movflags',
+        '+faststart',
+        outPath,
+      ]);
+    } else {
+      await runFfmpeg([
+        '-y',
+        '-stream_loop',
+        '-1',
+        '-i',
+        bgPath,
+        '-i',
+        overlayPath,
+        '-f',
+        'lavfi',
+        '-i',
+        'anullsrc=channel_layout=stereo:sample_rate=44100',
+        '-filter_complex',
+        '[0:v]scale=1080:1350:force_original_aspect_ratio=increase,crop=1080:1350,setsar=1[bg];[1:v]scale=1080:1350[ov];[bg][ov]overlay=0:0:format=auto,format=yuv420p[out]',
+        '-map',
+        '[out]',
+        '-map',
+        '2:a',
+        '-t',
+        String(duration),
+        '-r',
+        '30',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '22',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-ar',
+        '44100',
+        '-ac',
+        '2',
+        '-shortest',
+        '-movflags',
+        '+faststart',
+        outPath,
+      ]);
+    }
 
     const mp4Buffer = await fs.readFile(outPath);
     const r2 = getR2ClientIfConfigured();
