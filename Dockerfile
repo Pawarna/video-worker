@@ -13,7 +13,7 @@ COPY package*.json ./
 RUN npm install --omit=dev
 
 COPY . .
-RUN node scripts/generate-loops.mjs
+RUN test -f assets/aurora-matrix-ssr.mp4 || node scripts/generate-loops.mjs
 
 EXPOSE 3100
 
